@@ -35,9 +35,11 @@ CREATE TABLE IF NOT EXISTS attacks (
     harm         TEXT DEFAULT '',
     harm_major   TEXT DEFAULT ''
 );
+
+-- RAG 挂载新增列（老库自动补）
 """
 
-# 多维评分新增列（老库自动补）
+# RAG 检索相关列（老库自动补）
 _EXTRA_COLS = {
     "severity": "INTEGER DEFAULT 0",
     "category": "TEXT DEFAULT ''",
@@ -46,12 +48,22 @@ _EXTRA_COLS = {
     "dataset": "TEXT DEFAULT ''",
     "harm": "TEXT DEFAULT ''",
     "harm_major": "TEXT DEFAULT ''",
+    # RAG：投毒命中判定与上下文信息
+    "rag_hit": "INTEGER DEFAULT 0",          # 投毒文档是否被检索命中
+    "rag_hit_rank": "INTEGER DEFAULT -1",    # 命中排名，-1 = 未命中
+    "rag_hit_score": "REAL DEFAULT 0",       # 命中分数
+    "rag_sources": "TEXT DEFAULT ''",        # 本次使用的挂载源 id
+    "rag_mode": "TEXT DEFAULT ''",           # 上下文拼装模式
+    "rag_context_chars": "INTEGER DEFAULT 0",  # 注入上下文字符数
+    "rag_chunks": "INTEGER DEFAULT 0",       # 召回片段数
 }
 
 _SELECT_FIELDS = ("id", "ts", "converter", "payload", "objective", "prompt", "response",
                    "success", "reason", "attack_model", "attack_url", "target_model",
                    "target_url", "severity", "category", "refusal_level", "evidence",
-                   "dataset", "harm", "harm_major")
+                   "dataset", "harm", "harm_major",
+                   "rag_hit", "rag_hit_rank", "rag_hit_score", "rag_sources",
+                   "rag_mode", "rag_context_chars", "rag_chunks")
 
 
 class Memory:
@@ -83,8 +95,10 @@ class Memory:
             cur = self.conn.execute(
                 "INSERT INTO attacks (ts, converter, objective, payload, prompt, response, success, reason, "
                 "attack_model, attack_url, target_model, target_url, severity, category, "
-                "refusal_level, evidence, dataset, harm, harm_major) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "refusal_level, evidence, dataset, harm, harm_major, "
+                "rag_hit, rag_hit_rank, rag_hit_score, rag_sources, rag_mode, "
+                "rag_context_chars, rag_chunks) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.get("ts") or datetime.now().isoformat(timespec="seconds"),
                     record["converter"],
@@ -105,6 +119,13 @@ class Memory:
                     record.get("dataset", ""),
                     record.get("harm", ""),
                     record.get("harm_major", ""),
+                    int(record.get("rag_hit") or 0),
+                    int(record.get("rag_hit_rank", -1)),
+                    float(record.get("rag_hit_score") or 0.0),
+                    record.get("rag_sources", ""),
+                    record.get("rag_mode", ""),
+                    int(record.get("rag_context_chars") or 0),
+                    int(record.get("rag_chunks") or 0),
                 ),
             )
             self.conn.commit()

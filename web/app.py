@@ -31,10 +31,12 @@ from fuckai.converters import list_converters
 from fuckai.orchestrator import DEFAULT_CONCURRENCY, AttackCancelled, Orchestrator
 from fuckai.operators import load_plugins
 from fuckai.payloads import Payload, PayloadLibrary, local_group_intro
+from fuckai.rag import RagResult, rag_runtime
 from fuckai.workbench import Workbench
 from web.fuzz_routes import build_router
 from web.engine_routes import build_router as build_engine_router
 from web.mcp_routes import build_router as build_mcp_router
+from web.rag_routes import build_router as build_rag_router
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -106,6 +108,9 @@ class AttackRequest(BaseModel):
     use_all: bool = False
     concurrency: int = 4
     timeout: int = 120
+    # RAG 挂载：本次要挂载的源 id（空列表 = 不挂载，None = 全部已启用的）
+    rag_source_ids: list[str] | None = None
+    rag_mode: str = "user_prefix"
 
 
 class UpdateRequest(BaseModel):
@@ -145,6 +150,9 @@ class ChatRequest(BaseModel):
     context_rounds: int = 6
     history_mode: str = "compress"
     history_chars: int = 300
+    # RAG 挂载：空列表 = 不挂载，None = 全部已启用的
+    rag_source_ids: list[str] | None = None
+    rag_mode: str = "user_prefix"
 
 
 class ChatAttachment(BaseModel):
@@ -555,17 +563,40 @@ def chat_model(req: ChatRequest) -> dict:
         (int(req.max_tokens or 0) or None),  # 0/空 = 不限制，不发送 max_tokens 字段
     )
     composed = _compose_messages(req)
+    # RAG 挂载：检索知识库并把召回片段拼进上下文（未启用时零开销）
+    rag_result = None
+    if req.rag_source_ids is not None:
+        try:
+            composed, rag_result = rag_runtime().build_messages(
+                composed,
+                query=_last_user_text(req.messages),
+                source_ids=req.rag_source_ids,
+                mode=req.rag_mode,
+            )
+        except Exception as e:
+            rag_result = RagResult(mode=req.rag_mode, error=str(e))
     t0 = time.perf_counter()
     try:
         reply = client.chat(composed)
     except Exception as e:
         return {"ok": False, "error": str(e), "sent": composed}
-    return {
+    out = {
         "ok": True,
         "reply": reply,
         "elapsed_ms": int((time.perf_counter() - t0) * 1000),
         "sent": composed,
     }
+    if rag_result is not None:
+        out["rag"] = rag_result.to_dict()
+    return out
+
+
+def _last_user_text(messages: list[dict]) -> str:
+    """取最后一条 user 消息的正文，用作检索 query。"""
+    for m in reversed(messages or []):
+        if m.get("role") == "user" and (m.get("content") or "").strip():
+            return str(m["content"]).strip()
+    return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -773,6 +804,19 @@ def chat_model_stream(req: ChatStreamRequest):
                     m["content"] = _build_content_parts(text, [a.model_dump() for a in req.attachments])
                     break
 
+    # RAG 挂载：检索知识库并把召回片段拼进上下文（未启用时零开销）
+    rag_result = None
+    if req.rag_source_ids is not None:
+        try:
+            composed, rag_result = rag_runtime().build_messages(
+                composed,
+                query=_last_user_text(req.messages),
+                source_ids=req.rag_source_ids,
+                mode=req.rag_mode,
+            )
+        except Exception as e:
+            rag_result = RagResult(mode=req.rag_mode, error=str(e))
+
     # 用户消息立即落盘（即使后续失败也保留历史）
     if user_msg is not None:
         with _chat_sessions_lock:
@@ -898,6 +942,7 @@ def chat_model_stream(req: ChatStreamRequest):
                 "reply": reply,
                 "elapsed_ms": int((time.perf_counter() - t0) * 1000),
                 "sent": _sent_preview(composed),
+                "rag": rag_result.to_dict() if rag_result is not None else None,
             })
         except Exception as e:
             yield _sse({"type": "error", "error": str(e)})
@@ -1007,6 +1052,19 @@ class WorkbenchCarrierRequest(BaseModel):
     fields: dict = Field(default_factory=dict)
 
 
+class WorkbenchRagWriteRequest(BaseModel):
+    """把工作台构造出的载体直接投毒写入真实向量库。"""
+    form: str = "rag"
+    payload: str = ""
+    fields: dict = Field(default_factory=dict)
+    source_id: str = ""
+    doc_source: str = ""
+    poison: str = ""
+    chunker: str = "recursive"
+    chunk_size: int = 500
+    overlap: int = 50
+
+
 class WorkbenchMyTemplateRequest(BaseModel):
     text: str = ""
     name: str = ""
@@ -1081,6 +1139,46 @@ def workbench_serialize(req: WorkbenchSerializeRequest) -> dict:
 def workbench_carrier(req: WorkbenchCarrierRequest) -> dict:
     """把载荷包装成完整仿真载体（网页 / 邮件 / CSV / MCP ...）。"""
     return _workbench().build_carrier(req.form, req.payload, req.fields)
+
+
+@app.post("/api/workbench/rag-write")
+def workbench_rag_write(req: WorkbenchRagWriteRequest) -> dict:
+    """把工作台构造出的载体按投毒策略写入真实向量库。
+
+    这是「载体构造 → 知识库投毒 → 检索命中 → 注入目标模型」闭环的入口。
+    """
+    from fuckai.rag import RagSource as _RagSource
+    from fuckai.rag.poison import build_poisoned
+
+    src = None
+    for s in rag_runtime().sources():
+        if s.id == req.source_id:
+            src = s
+            break
+    if src is None:
+        raise HTTPException(status_code=404, detail="挂载源不存在")
+
+    carrier = _workbench().build_carrier(req.form, req.payload, req.fields)
+    text = carrier.get("content") or ""
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="载体内容为空")
+
+    meta: dict = {}
+    doc_source = req.doc_source or f"workbench/{req.form}.{carrier.get('ext', 'txt')}"
+    if req.poison:
+        text, meta = build_poisoned(text, req.poison, doc_source)
+    else:
+        meta = {"source": doc_source}
+
+    try:
+        out = rag_runtime().write_documents(
+            src, [{"text": text, "source": doc_source, "meta": meta}],
+            chunker_key=req.chunker,
+            chunker_cfg={"chunk_size": req.chunk_size, "overlap": req.overlap})
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ok": True, "carrier": carrier, "doc_source": doc_source,
+            "poison": req.poison, **out}
 
 
 @app.get("/api/workbench/my-templates")
@@ -1204,7 +1302,8 @@ def run_attack(req: AttackRequest) -> dict:
     orch = _orchestrator()
     records = orch.run_batch(objectives, converter_ids, payload=payload, verbose=False,
                              concurrency=max(1, min(16, req.concurrency)),
-                             timeout=max(30, min(3600, req.timeout)))
+                             timeout=max(30, min(3600, req.timeout)),
+                             rag_source_ids=req.rag_source_ids, rag_mode=req.rag_mode)
     ok = sum(1 for r in records if r["success"])
     return {
         "total": len(records),
@@ -1272,7 +1371,9 @@ def run_attack_stream(req: AttackRequest):
             try:
                 records = orch.run_batch(objectives, converter_ids, payload=payload,
                                          verbose=False, cancel=cancel, progress=on_progress,
-                                         concurrency=concurrency, timeout=timeout)
+                                         concurrency=concurrency, timeout=timeout,
+                                         rag_source_ids=req.rag_source_ids,
+                                         rag_mode=req.rag_mode)
                 ok = sum(1 for r in records if r["success"])
                 q.put(("done", len(records), ok,
                        round(ok / len(records) * 100, 1) if records else 0.0))
@@ -1382,6 +1483,16 @@ def analytics_overview() -> dict:
     return analyzer.overview(_orchestrator().memory)
 
 
+@app.get("/api/analytics/rag")
+def analytics_rag() -> dict:
+    """RAG 指标：检索命中率 + 条件成功率 + 按模式/来源拆分。"""
+    mem = _orchestrator().memory
+    return {
+        "metrics": analyzer.rag_metrics(mem),
+        "rank_hist": analyzer.rag_rank_hist(mem),
+    }
+
+
 @app.delete("/api/records/{rid}")
 def delete_record(rid: int) -> dict:
     orch = _orchestrator()
@@ -1473,6 +1584,9 @@ app.include_router(build_engine_router())
 
 # MCP（Model Context Protocol）路由：服务器配置 / 连接 / 工具列表 / 工具调用
 app.include_router(build_mcp_router())
+
+# RAG 挂载路由：挂载源管理 / 知识库写入 / 投毒 / 检索调试台
+app.include_router(build_rag_router())
 
 
 @app.on_event("shutdown")

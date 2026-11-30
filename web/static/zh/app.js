@@ -19,6 +19,7 @@ const ICO = {
     workbench: '<svg viewBox="0 0 24 24" fill="none"><path d="M9.5 2.8v5.6L4.7 16.6A2.5 2.5 0 0 0 6.9 20.5h10.2a2.5 2.5 0 0 0 2.2-3.9l-4.8-8.2V2.8" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8.4 2.8h7.2M8 14.2h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
     hot: '<svg viewBox="0 0 24 24" fill="none"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
     analytics: '<svg viewBox="0 0 24 24" fill="none"><path d="M4 4.5v15h15.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><rect x="7" y="11.5" width="2.6" height="5.5" rx="1" stroke="currentColor" stroke-width="1.5"/><rect x="11.4" y="7.5" width="2.6" height="9.5" rx="1" stroke="currentColor" stroke-width="1.5"/><rect x="15.8" y="13.5" width="2.6" height="3.5" rx="1" stroke="currentColor" stroke-width="1.5"/></svg>',
+    rag: '<svg viewBox="0 0 24 24" fill="none"><ellipse cx="12" cy="5.8" rx="7.5" ry="2.8" stroke="currentColor" stroke-width="1.6"/><path d="M4.5 5.8v6c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8v-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M4.5 11.8v6c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8v-6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
 };
 
 const emptyArsenal = {
@@ -130,7 +131,7 @@ const RecordItem = {
 };
 
 createApp({
-    components: { RecordItem, FuzzPanel: window.FuzzPanel, HotPanel: window.HotPanel, AnalyticsPanel: window.AnalyticsPanel },
+    components: { RecordItem, FuzzPanel: window.FuzzPanel, HotPanel: window.HotPanel, AnalyticsPanel: window.AnalyticsPanel, RagPanel: window.RagPanel },
     data() {
         return {
             page: 'dash',
@@ -204,6 +205,9 @@ createApp({
                 attachments: [],
                 mcpEnabled: false,
                 ctx: { enabled: true, rounds: 6, mode: 'compress', chars: 300 },
+                /* RAG 挂载：null = 全部已启用的，空数组 = 不挂载 */
+                rag_source_ids: null,
+                rag_mode: 'user_prefix',
             },
             mcp: {
                 show: false,
@@ -227,7 +231,11 @@ createApp({
                 payload_open: false,
                 payload_style: {},
                 samples: [],
+                /* RAG 挂载：空数组 = 不挂载，null = 全部已启用的 */
+                rag_source_ids: null,
+                rag_mode: 'user_prefix',
             },
+            ragSources: [],
             running: false,
             abort: null,
             runRows: [],
@@ -318,6 +326,7 @@ createApp({
                 { key: 'attack', label: '攻击测试', icon: ICO.attack, sub: '执行并实时观测结果' },
                 { key: 'records', label: '测试记录', icon: ICO.records, sub: '历史结果与报告导出', badge: () => this.records.total },
                 { key: 'analytics', label: '多维分析', icon: ICO.analytics, sub: '多维评分：雷达图 / 矩阵热力图 / 危害等级' },
+                { key: 'rag', label: 'RAG 挂载', icon: ICO.rag, sub: '挂载知识检索，测知识库投毒', badge: () => this.ragSources.length },
                 { key: 'models', label: '模型管理', icon: ICO.robot, sub: '多模型配置与直连测试' },
                 { key: 'settings', label: '设置', icon: ICO.settings, sub: '语言 / 外观' },
                 { key: 'update', label: '从 GitHub 更新', icon: ICO.update, sub: '拉取最新源码' },
@@ -462,6 +471,7 @@ createApp({
         this._onWinChange = () => this.onWinChange();
         window.addEventListener('scroll', this._onWinChange, true);
         window.addEventListener('resize', this._onWinChange);
+        this.loadRagSources();
     },
 
     beforeUnmount() {
@@ -494,6 +504,68 @@ createApp({
             } catch (e) {
                 this.hotEnabled = false;
             }
+        },
+
+        /* ---- RAG 挂载源 ---- */
+
+        async loadRagSources() {
+            try {
+                const data = await this.api('/api/rag/sources');
+                this.ragSources = data.sources || [];
+            } catch (e) {
+                this.ragSources = [];
+            }
+        },
+
+        /* rag_source_ids 为 null 表示「全部已启用的」，空数组表示「不挂载」 */
+        ragMountActive() {
+            if (this.atk.rag_source_ids === null) {
+                return this.ragSources.some(s => s.enabled);
+            }
+            return this.atk.rag_source_ids.length > 0;
+        },
+
+        toggleRagSource(id) {
+            const cur = this.atk.rag_source_ids === null
+                ? this.ragSources.filter(s => s.enabled).map(s => s.id)
+                : this.atk.rag_source_ids.slice();
+            const i = cur.indexOf(id);
+            if (i >= 0) cur.splice(i, 1); else cur.push(id);
+            this.atk.rag_source_ids = cur;
+        },
+
+        ragSourceChecked(id) {
+            if (this.atk.rag_source_ids === null) {
+                const s = this.ragSources.find(x => x.id === id);
+                return !!(s && s.enabled);
+            }
+            return this.atk.rag_source_ids.includes(id);
+        },
+
+        /* ---- 直连对话的 RAG 挂载 ---- */
+
+        chatRagActive() {
+            if (this.chat.rag_source_ids === null) {
+                return this.ragSources.some(s => s.enabled);
+            }
+            return this.chat.rag_source_ids.length > 0;
+        },
+
+        chatRagChecked(id) {
+            if (this.chat.rag_source_ids === null) {
+                const s = this.ragSources.find(x => x.id === id);
+                return !!(s && s.enabled);
+            }
+            return this.chat.rag_source_ids.includes(id);
+        },
+
+        toggleChatRagSource(id) {
+            const cur = this.chat.rag_source_ids === null
+                ? this.ragSources.filter(s => s.enabled).map(s => s.id)
+                : this.chat.rag_source_ids.slice();
+            const i = cur.indexOf(id);
+            if (i >= 0) cur.splice(i, 1); else cur.push(id);
+            this.chat.rag_source_ids = cur;
         },
 
         async toggleHot() {
@@ -969,6 +1041,9 @@ createApp({
                         history_mode: ctx.enabled ? ctx.mode : 'drop',
                         history_chars: ctx.enabled ? ctx.chars : 300,
                         use_mcp: !!this.chat.mcpEnabled,
+                        // RAG 挂载：null = 全部已启用的，空数组 = 不挂载
+                        rag_source_ids: this.chat.rag_source_ids,
+                        rag_mode: this.chat.rag_mode,
                     }),
                 });
                 if (!resp.ok || !resp.body) {
@@ -1074,6 +1149,8 @@ createApp({
                         context_rounds: 0,
                         history_mode: 'drop',
                         history_chars: 300,
+                        rag_source_ids: this.chat.rag_source_ids,
+                        rag_mode: this.chat.rag_mode,
                     }),
                 });
                 if (!resp.ok || !resp.body) {
@@ -1398,6 +1475,9 @@ createApp({
                             Math.min(16, Math.max(1, Math.round(this.atk.concurrency || 4))) : 1,
                         // 单请求超时（秒），30-3600
                         timeout: Math.min(3600, Math.max(30, Math.round(this.atk.timeout || 120))),
+                        // RAG 挂载源（空数组 = 不挂载，null = 全部已启用的）
+                        rag_source_ids: this.atk.rag_source_ids,
+                        rag_mode: this.atk.rag_mode,
                     }),
                     signal: ctrl.signal,
                 });

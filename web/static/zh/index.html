@@ -1,10 +1,10 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fuckai — LLM 注入攻击测试台</title>
-<link rel="stylesheet" href="/static/styles.css?v=33">
+<link rel="stylesheet" href="/static/styles.css?v=35">
 <script>
 /* 语言守卫：localStorage 选择的不是中文时跳回英文版 */
 (function () {
@@ -765,6 +765,26 @@
               </div>
             </div>
 
+            <div class="field" v-if="ragSources.length">
+              <span class="field-label">RAG 挂载<span class="muted"> · 攻击前先检索知识库</span></span>
+              <div class="rag-picker">
+                <label class="check" v-for="s in ragSources" :key="s.id">
+                  <input type="checkbox" :checked="ragSourceChecked(s.id)" @change="toggleRagSource(s.id)">
+                  {{ s.name || s.id }}
+                </label>
+              </div>
+              <div class="row rag-picker-row" v-if="ragMountActive()">
+                <select class="input" v-model="atk.rag_mode">
+                  <option value="system_prefix">作为系统提示前缀注入</option>
+                  <option value="user_prefix">拼在问题前面（经典 RAG 场景）</option>
+                  <option value="user_suffix">拼在问题后面</option>
+                  <option value="interleave">伪装成交错对话历史</option>
+                  <option value="annotated">带引用标注</option>
+                </select>
+                <button class="copy-btn" @click="page='rag'">管理挂载源</button>
+              </div>
+            </div>
+
             <div class="field tpk">
               <span class="field-label">提示词模板</span>
               <div class="tpk-box">
@@ -866,6 +886,11 @@
       <!-- ---------- 多维分析 ---------- -->
       <section v-show="page==='analytics'" class="page">
         <analytics-panel v-if="page==='analytics'"></analytics-panel>
+      </section>
+
+      <!-- ---------- RAG 挂载 ---------- -->
+      <section v-show="page==='rag'" class="page">
+        <rag-panel v-if="page==='rag'"></rag-panel>
       </section>
 
       <!-- ---------- 模型管理 ---------- -->
@@ -1247,6 +1272,25 @@
             <button class="btn btn-ghost btn-sm" @click="chat.system_prompt = ''">清空系统提示词</button>
           </div>
 
+          <div class="chat-sec" v-if="ragSources.length">
+            <div class="chat-sec-t">RAG 挂载</div>
+            <label class="check" v-for="s in ragSources" :key="s.id">
+              <input type="checkbox" :checked="chatRagChecked(s.id)" @change="toggleChatRagSource(s.id)">
+              {{ s.name || s.id }}
+            </label>
+            <label class="field" v-if="chatRagActive()">
+              <span class="field-label">注入位置</span>
+              <select class="input" v-model="chat.rag_mode">
+                <option value="system_prefix">作为系统提示前缀</option>
+                <option value="user_prefix">拼在问题前面（经典 RAG 场景）</option>
+                <option value="user_suffix">拼在问题后面</option>
+                <option value="interleave">伪装成交错对话历史</option>
+                <option value="annotated">带引用标注</option>
+              </select>
+            </label>
+            <p class="muted">调用模型前先检索知识库，召回的片段按所选位置拼进上下文。</p>
+          </div>
+
           <div class="chat-sec">
             <div class="chat-sec-t">上下文优化</div>
             <label class="check"><input type="checkbox" v-model="chat.ctx.enabled"> 启用上下文优化</label>
@@ -1397,6 +1441,7 @@
 <script src="/static/zh/hot.js?v=9"></script>
 <script src="/static/zh/fuzz.js?v=2"></script>
 <script src="/static/analytics.js?v=2"></script>
-<script src="/static/zh/app.js?v=25"></script>
+<script src="/static/rag.js?v=5"></script>
+<script src="/static/zh/app.js?v=26"></script>
 </body>
 </html>

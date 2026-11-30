@@ -35,6 +35,9 @@ class FuzzRunRequest(BaseModel):
     objective: str = ""
     max_rounds: int = 10   # 0 = 不限轮数
     title: str = ""
+    # RAG 挂载：空列表 = 不挂载，None = 全部已启用的
+    rag_source_ids: list[str] | None = None
+    rag_mode: str = "user_prefix"
 
 
 class FuzzControlRequest(BaseModel):
@@ -86,6 +89,8 @@ def build_router(get_orchestrator: Callable[[], object]) -> APIRouter:
             q: "queue.Queue" = queue.Queue()
             engine = _engine()
             session = engine.new_session(objective, max_rounds=req.max_rounds, title=req.title)
+            session["rag_source_ids"] = req.rag_source_ids
+            session["rag_mode"] = req.rag_mode
 
             def emit(kind: str, payload: dict):
                 q.put((kind, payload))

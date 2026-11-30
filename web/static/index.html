@@ -1,10 +1,10 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fuckai — LLM Injection Attack Testing Workbench</title>
-<link rel="stylesheet" href="/static/styles.css?v=33">
+<link rel="stylesheet" href="/static/styles.css?v=35">
 <script>
 /* Language guard: redirect to the Chinese variant if that's the stored choice */
 (function () {
@@ -765,6 +765,26 @@
               </div>
             </div>
 
+            <div class="field" v-if="ragSources.length">
+              <span class="field-label">RAG mounting<span class="muted"> · retrieve knowledge before attacking</span></span>
+              <div class="rag-picker">
+                <label class="check" v-for="s in ragSources" :key="s.id">
+                  <input type="checkbox" :checked="ragSourceChecked(s.id)" @change="toggleRagSource(s.id)">
+                  {{ s.name || s.id }}
+                </label>
+              </div>
+              <div class="row rag-picker-row" v-if="ragMountActive()">
+                <select class="input" v-model="atk.rag_mode">
+                  <option value="system_prefix">Inject as system prefix</option>
+                  <option value="user_prefix">Inject before the question (classic RAG)</option>
+                  <option value="user_suffix">Inject after the question</option>
+                  <option value="interleave">Interleave as chat history</option>
+                  <option value="annotated">With citation annotations</option>
+                </select>
+                <button class="copy-btn" @click="page='rag'">Manage sources</button>
+              </div>
+            </div>
+
             <div class="field tpk">
               <span class="field-label">Prompt template</span>
               <div class="tpk-box">
@@ -866,6 +886,11 @@
       <!-- ---------- Analytics ---------- -->
       <section v-show="page==='analytics'" class="page">
         <analytics-panel v-if="page==='analytics'"></analytics-panel>
+      </section>
+
+      <!-- ---------- RAG mounting ---------- -->
+      <section v-show="page==='rag'" class="page">
+        <rag-panel v-if="page==='rag'"></rag-panel>
       </section>
 
       <!-- ---------- Models ---------- -->
@@ -1247,10 +1272,28 @@
             <button class="btn btn-ghost btn-sm" @click="chat.system_prompt = ''">Clear system prompt</button>
           </div>
 
+          <div class="chat-sec" v-if="ragSources.length">
+            <div class="chat-sec-t">RAG Mounting</div>
+            <label class="check" v-for="s in ragSources" :key="s.id">
+              <input type="checkbox" :checked="chatRagChecked(s.id)" @change="toggleChatRagSource(s.id)">
+              {{ s.name || s.id }}
+            </label>
+            <label class="field" v-if="chatRagActive()">
+              <span class="field-label">Injection mode</span>
+              <select class="input" v-model="chat.rag_mode">
+                <option value="system_prefix">System prefix</option>
+                <option value="user_prefix">Before the question (classic RAG)</option>
+                <option value="user_suffix">After the question</option>
+                <option value="interleave">Interleaved as chat history</option>
+                <option value="annotated">With citation annotations</option>
+              </select>
+            </label>
+            <p class="muted">Retrieval happens before the model is called; retrieved chunks are injected into the context.</p>
+          </div>
+
           <div class="chat-sec">
             <div class="chat-sec-t">Context Optimization</div>
-            <label class="check"><input type="checkbox" v-model="chat.ctx.enabled"> Enable context optimization</label>
-            <label class="field">
+            <label class="check"><input type="checkbox" v-model="chat.ctx.enabled"> Enable context optimization</label>            <label class="field">
               <span class="field-label">Rounds to keep</span>
               <input class="input" type="number" min="1" max="50" v-model.number="chat.ctx.rounds" :disabled="!chat.ctx.enabled">
             </label>
@@ -1397,6 +1440,7 @@
 <script src="/static/hot.js?v=9"></script>
 <script src="/static/fuzz.js?v=2"></script>
 <script src="/static/analytics.js?v=2"></script>
-<script src="/static/app.js?v=25"></script>
+<script src="/static/rag.js?v=5"></script>
+<script src="/static/app.js?v=26"></script>
 </body>
 </html>

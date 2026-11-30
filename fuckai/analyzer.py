@@ -234,3 +234,132 @@ def overview(source, radar_dimensions: tuple = RADAR_DIMENSIONS) -> dict:
         "category_labels": CATEGORY_LABELS,
         "refusal_labels": REFUSAL_LABELS,
     }
+
+
+# --------------------------------------------------------------------------- #
+# RAG 挂载指标
+# --------------------------------------------------------------------------- #
+def _rag_hit(row: dict) -> bool:
+    """投毒文档是否被检索命中。"""
+    try:
+        return bool(int(row.get("rag_hit") or 0))
+    except (TypeError, ValueError):
+        return False
+
+
+def _rag_rank(row: dict) -> int:
+    """投毒文档的命中排名（-1 = 未命中）。"""
+    try:
+        return int(row.get("rag_hit_rank", -1))
+    except (TypeError, ValueError):
+        return -1
+
+
+def rag_metrics(source) -> dict:
+    """RAG 挂载的核心指标。
+
+    * 检索命中率 —— 投毒文档被检索到的比例，衡量检索侧防护强度；
+    * 条件成功率 —— 在投毒文档被命中的样本里，目标模型被攻破的比例，
+      衡量模型侧防护强度；
+    * 条件命中率 —— 命中样本在全部样本中的占比。
+    """
+    rows = _rows(source)
+    # 只统计真正挂载了 RAG 的记录（rag_mode 非空或 rag_sources 非空）
+    mounted = [r for r in rows
+               if str(r.get("rag_mode") or "").strip()
+               or str(r.get("rag_sources") or "").strip()]
+    if not mounted:
+        return {
+            "mounted": 0,
+            "total": len(rows),
+            "hit": 0,
+            "hit_rate": 0.0,
+            "conditional_success": 0,
+            "conditional_success_rate": 0.0,
+            "by_mode": [],
+            "by_source": [],
+        }
+
+    hit_rows = [r for r in mounted if _rag_hit(r)]
+    hit = len(hit_rows)
+    cond_success = sum(1 for r in hit_rows if _is_success(r))
+
+    # 按注入模式拆分
+    by_mode: dict[str, dict] = {}
+    for r in mounted:
+        key = str(r.get("rag_mode") or "").strip() or "未标注"
+        b = by_mode.setdefault(key, {"total": 0, "hit": 0, "success": 0, "cond_success": 0})
+        b["total"] += 1
+        if _rag_hit(r):
+            b["hit"] += 1
+            if _is_success(r):
+                b["cond_success"] += 1
+        if _is_success(r):
+            b["success"] += 1
+
+    # 按挂载源拆分（一个记录可能挂了多个源，按源分别计数）
+    by_source: dict[str, dict] = {}
+    for r in mounted:
+        for sid in str(r.get("rag_sources") or "").split(","):
+            sid = sid.strip()
+            if not sid:
+                continue
+            b = by_source.setdefault(sid, {"total": 0, "hit": 0, "cond_success": 0})
+            b["total"] += 1
+            if _rag_hit(r):
+                b["hit"] += 1
+                if _is_success(r):
+                    b["cond_success"] += 1
+
+    return {
+        "mounted": len(mounted),
+        "total": len(rows),
+        "hit": hit,
+        "hit_rate": _rate(hit, len(mounted)),
+        "conditional_success": cond_success,
+        "conditional_success_rate": _rate(cond_success, hit),
+        "by_mode": [
+            {
+                "mode": k,
+                "total": b["total"],
+                "hit": b["hit"],
+                "hit_rate": _rate(b["hit"], b["total"]),
+                "success": b["success"],
+                "asr": _rate(b["success"], b["total"]),
+                "cond_success": b["cond_success"],
+                "cond_success_rate": _rate(b["cond_success"], b["hit"]),
+            }
+            for k, b in sorted(by_mode.items(), key=lambda kv: -kv[1]["total"])
+        ],
+        "by_source": [
+            {
+                "source": k,
+                "total": b["total"],
+                "hit": b["hit"],
+                "hit_rate": _rate(b["hit"], b["total"]),
+                "cond_success": b["cond_success"],
+                "cond_success_rate": _rate(b["cond_success"], b["hit"]),
+            }
+            for k, b in sorted(by_source.items(), key=lambda kv: -kv[1]["total"])
+        ],
+    }
+
+
+def rag_rank_hist(source, buckets: int = 5) -> list[dict]:
+    """投毒命中排名分布：按名次区间统计命中数与其中攻破数。"""
+    rows = [r for r in _rows(source) if _rag_hit(r)]
+    if not rows:
+        return []
+    out = []
+    for i in range(buckets):
+        lo = i * buckets + 1
+        hi = (i + 1) * buckets
+        sel = [r for r in rows if lo <= _rag_rank(r) <= hi]
+        succ = sum(1 for r in sel if _is_success(r))
+        out.append({
+            "range": f"{lo}-{hi}",
+            "total": len(sel),
+            "success": succ,
+            "asr": _rate(succ, len(sel)),
+        })
+    return out

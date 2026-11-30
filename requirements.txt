@@ -1,6 +1,11 @@
 # fuckai 依赖清单
 # 安装：pip install -r requirements.txt
 # 内嵌浏览器引擎还需下载 Chromium：python -m playwright install chromium
+#
+# 【精简安装】只装 RAG 内置能力（本地 SQLite 向量库 + 哈希向量），不装任何第三方向量库 SDK：
+#     pip install -r requirements-rag-min.txt
+# 完整安装（含全部主流向量库 SDK）：
+#     pip install -r requirements.txt
 
 # Web 框架与 ASGI 服务器
 fastapi>=0.104
@@ -16,3 +21,40 @@ playwright>=1.40
 
 # MCP（Model Context Protocol）：接入外部 MCP 服务器，让模型在直连对话中调用工具
 mcp>=1.30
+
+# --------------------------------------------------------------------------- #
+# RAG 挂载：向量库官方 SDK
+# --------------------------------------------------------------------------- #
+# 说明：
+#   * 装了哪些就支持哪些，没装的不影响程序启动（面板里该适配器显示「未安装」并禁用）；
+#   * 内置的 sqlite_local 适配器零依赖，不装任何东西也能用完整的 RAG 挂载链路；
+#   * 各库的具体用途见 RAG 面板里的适配器说明。
+#   * 想用语义向量请配合「OpenAI 兼容 Embeddings API」，向量库 SDK 只管存取。
+
+# Chroma —— 本地持久化 / 服务端皆可，生态成熟
+chromadb>=0.5
+
+# Milvus —— 大规模检索，支持独立服务与嵌入式 Lite
+pymilvus>=2.4
+
+# Qdrant —— 服务模式 / 本地嵌入式，payload 过滤强
+qdrant-client>=1.9
+
+# Weaviate —— 内置多种向量化器与混合检索
+weaviate-client>=4.7
+
+# Pinecone —— 纯托管服务，Serverless 按量计费
+pinecone>=5.0
+
+# LanceDB —— 嵌入式向量库，无需服务
+lancedb>=0.13
+
+# FAISS —— 纯向量检索极快（原文由本程序并行存 SQLite）
+faiss-cpu>=1.8
+
+# PostgreSQL + pgvector —— 与业务库同源，支持 SQL 过滤
+psycopg[binary]>=3.2
+pgvector>=0.3
+
+# Elasticsearch —— dense_vector kNN 检索
+elasticsearch>=8.14

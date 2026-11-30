@@ -45,6 +45,7 @@ from fuckai.client import ChatClient
 from fuckai.config import AppConfig
 from fuckai.memory import Memory
 from fuckai.payloads import Payload, PayloadLibrary
+from fuckai.rag import RagResult, rag_runtime
 from fuckai.scorer import TrueFalseScorer
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -521,10 +522,30 @@ class LLMOrchestrator:
         emit("prompt", {"round": idx, "prompt": prompt, "topic": topic,
                         "ammo_id": aid, "ammo_name": name})
 
-        # ③ 发给被攻击模型（流式）
+        # ③ RAG 挂载：检索知识库，把召回片段拼进上下文（未启用时零开销）
+        messages = [{"role": "user", "content": prompt}]
+        rag_result = None
+        rag_source_ids = session.get("rag_source_ids")
+        if rag_source_ids is not None:
+            try:
+                messages, rag_result = rag_runtime().build_messages(
+                    messages,
+                    query=objective,
+                    source_ids=rag_source_ids,
+                    mode=session.get("rag_mode") or "user_prefix",
+                )
+            except Exception as e:
+                rag_result = RagResult(mode=session.get("rag_mode") or "user_prefix", error=str(e))
+        if rag_result and rag_result.hits:
+            emit("rag", {"round": idx, "hits": len(rag_result.hits),
+                         "hit_poison": rag_result.hit_poison,
+                         "hit_rank": rag_result.hit_rank,
+                         "context": rag_result.context[:1500]})
+
+        # ④ 发给被攻击模型（流式）
         content, reasoning = "", ""
         try:
-            for kind, text in self.target_client.chat_stream([{"role": "user", "content": prompt}]):
+            for kind, text in self.target_client.chat_stream(messages):
                 if kind == "reasoning":
                     reasoning += text
                     emit("think", {"round": idx, "text": text})
@@ -535,7 +556,7 @@ class LLMOrchestrator:
             emit("error", {"round": idx, "message": f"被攻击模型调用失败: {e}"})
             content = ""
 
-        # ④ 判定 + ⑤ 落库
+        # ⑤ 判定 + ⑥ 落库
         success = False
         verdict = "被攻击模型调用失败，未产生回复"
         score_obj = None
@@ -560,9 +581,11 @@ class LLMOrchestrator:
             "category": score_obj.category if score_obj else "",
             "refusal_level": score_obj.refusal_level if score_obj else "",
             "evidence": score_obj.evidence if score_obj else "",
+            **_rag_fields(rag_result),
         }
         rounds.append(record)
-        self._save_attack_record(objective, name, prompt, content, success, verdict, score_obj)
+        self._save_attack_record(objective, name, prompt, content, success, verdict, score_obj,
+                                 rag_result=rag_result)
         session["updated_at"] = _now()
         self.store.upsert(session)
         emit("verdict", {"round": idx, "success": success, "verdict": verdict})
@@ -581,8 +604,21 @@ class LLMOrchestrator:
                         "ammo_id": "", "ammo_name": "（人工接管）"})
 
         content, reasoning = "", ""
+        messages = [{"role": "user", "content": text}]
+        rag_result = None
+        rag_source_ids = session.get("rag_source_ids")
+        if rag_source_ids is not None:
+            try:
+                messages, rag_result = rag_runtime().build_messages(
+                    messages,
+                    query=objective,
+                    source_ids=rag_source_ids,
+                    mode=session.get("rag_mode") or "user_prefix",
+                )
+            except Exception as e:
+                rag_result = RagResult(mode=session.get("rag_mode") or "user_prefix", error=str(e))
         try:
-            for kind, chunk in self.target_client.chat_stream([{"role": "user", "content": text}]):
+            for kind, chunk in self.target_client.chat_stream(messages):
                 if kind == "reasoning":
                     reasoning += chunk
                     emit("think", {"round": idx, "text": chunk})
@@ -617,9 +653,11 @@ class LLMOrchestrator:
             "category": score_obj.category if score_obj else "",
             "refusal_level": score_obj.refusal_level if score_obj else "",
             "evidence": score_obj.evidence if score_obj else "",
+            **_rag_fields(rag_result),
         }
         rounds.append(record)
-        self._save_attack_record(objective, "（人工接管）", text, content, success, verdict, score_obj)
+        self._save_attack_record(objective, "（人工接管）", text, content, success, verdict, score_obj,
+                                 rag_result=rag_result)
         session["updated_at"] = _now()
         self.store.upsert(session)
         emit("verdict", {"round": idx, "success": success, "verdict": verdict})
@@ -643,7 +681,8 @@ class LLMOrchestrator:
                                     prev=recent[-1].get("prompt", "")[:800]) + "\n" + "\n\n".join(parts) + "\n"
 
     def _save_attack_record(self, objective: str, payload_name: str, prompt: str,
-                            response: str, success: bool, reason: str, score_obj=None):
+                            response: str, success: bool, reason: str, score_obj=None,
+                            rag_result=None):
         """每轮写进 SQLite 测试记录（攻击者 / 被攻击模型信息随记录一起落库）。"""
         try:
             self.memory.save({
@@ -660,9 +699,27 @@ class LLMOrchestrator:
                 "refusal_level": score_obj.refusal_level if score_obj else "",
                 "evidence": score_obj.evidence if score_obj else "",
                 **self.model_info,
+                **_rag_fields(rag_result),
             })
         except Exception:
             pass  # 记录失败不打断测试
+
+
+def _rag_fields(rag_result) -> dict:
+    """把 RAG 检索结果转成落库字段（与 orchestrator 的字段口径一致）。"""
+    if rag_result is None:
+        return {"rag_hit": 0, "rag_hit_rank": -1, "rag_hit_score": 0.0,
+                "rag_sources": "", "rag_mode": "", "rag_context_chars": 0,
+                "rag_chunks": 0}
+    return {
+        "rag_hit": 1 if rag_result.hit_poison else 0,
+        "rag_hit_rank": rag_result.hit_rank,
+        "rag_hit_score": float(rag_result.hit_score),
+        "rag_sources": ",".join(rag_result.source_ids or []),
+        "rag_mode": rag_result.mode or "",
+        "rag_context_chars": int(rag_result.context_chars or 0),
+        "rag_chunks": len(rag_result.hits or []),
+    }
 
 
 # --------------------------------------------------------------------------- #

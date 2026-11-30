@@ -1,0 +1,31 @@
+# fuckai 精简依赖 —— 只保留 Web 层 + RAG 内置能力
+#
+# 用途：不想装一大堆向量库 SDK 时用这个。装完后 RAG 挂载依然完整可用，
+# 只是向量库只能用内置的「本地 SQLite（内置）」适配器
+# （零依赖，纯 Python 算余弦相似度，够跑完整条投毒闭环）。
+#
+# 安装：pip install -r requirements-rag-min.txt
+
+# Web 框架与 ASGI 服务器
+fastapi>=0.104
+uvicorn[standard]>=0.26
+python-multipart>=0.0.6
+
+# 配置 / 弹药库 / 精选资料等 YAML 解析
+pyyaml>=6.0
+
+# 内嵌浏览器引擎（AI Safety HOT）
+playwright>=1.40
+
+# MCP（Model Context Protocol）
+mcp>=1.30
+
+# --------------------------------------------------------------------------- #
+# RAG 内置能力不需要任何额外依赖：
+#   * 向量库     → fuckai/rag/stores/sqlite_local.py（标准库 sqlite3）
+#   * 向量化     → fuckai/rag/embedding.py（纯 Python 哈希向量）
+#   * 切分       → fuckai/rag/chunking.py（纯 Python）
+#   * BM25       → fuckai/rag/bm25.py（纯 Python）
+#   * 混合融合   → fuckai/rag/fusion.py（纯 Python RRF）
+#   * 外部 RAG   → fuckai/rag/external.py（标准库 urllib）
+# --------------------------------------------------------------------------- #
