@@ -90,6 +90,13 @@
         embedModel: 'Embeddings 模型',
         embedModelPh: 'text-embedding-3-small',
         apiKey: 'API Key',
+        apiKeyPh: 'sk-…（留空则沿用已保存的 Key）',
+        keySavedTip: '已保存（{mask}），留空则沿用原 Key',
+        keyConfigured: 'Key 已配置',
+        keyBroken: 'Key 无效（含打码字符）',
+        keyMissing: '未填写 Key',
+        keyBrokenTip: '当前保存的 Key 里含有打码字符（*），服务商一定会拒绝。请重新填写真实完整的 API Key 后再保存。',
+        testIdle: '尚未测试，点击「测试连接」查看结果',
         testConn: '测试连接',
         testOk: '连接成功',
         testFail: '连接失败',
@@ -177,6 +184,13 @@
         embedModel: 'Embeddings model',
         embedModelPh: 'text-embedding-3-small',
         apiKey: 'API Key',
+        apiKeyPh: 'sk-… (leave blank to keep the saved key)',
+        keySavedTip: 'Saved ({mask}) — leave blank to keep the current key',
+        keyConfigured: 'Key set',
+        keyBroken: 'Key invalid (contains masked characters)',
+        keyMissing: 'No key entered',
+        keyBrokenTip: 'The saved key contains masked characters (*), so the provider will reject it. Enter the real, complete API Key and save again.',
+        testIdle: 'Not tested yet — click "Test connection" to see the result',
         testConn: 'Test connection',
         testOk: 'Connected',
         testFail: 'Connection failed',
@@ -226,6 +240,41 @@
 
     function pct(v) { return (Math.round((v || 0) * 1000) / 10) + '%'; }
 
+    /* 上游报的是原始报错，这里翻译成人话 */
+    function friendlyErr(msg) {
+        const s = String(msg || '');
+        if (!s) return '';
+        if (/invalid_api_key|Incorrect API key|HTTP 401/i.test(s)) {
+            return IS_ZH
+                ? 'API Key 无效或已过期（401），请到服务商控制台确认 Key 完整有效、且该模型已开通'
+                : 'Invalid or expired API key (401). Check the key in the provider console and make sure the model is enabled.';
+        }
+        if (/HTTP 403/i.test(s)) {
+            return IS_ZH
+                ? '没有访问权限（403），这个 Key 无权调用该模型'
+                : 'Forbidden (403). This key is not allowed to call that model.';
+        }
+        if (/HTTP 404|model_not_found|not found/i.test(s)) {
+            return IS_ZH
+                ? '接口或模型不存在（404），请检查 Embeddings 地址与模型名'
+                : 'Endpoint or model not found (404). Check the embeddings base_url and model name.';
+        }
+        if (/HTTP 429/i.test(s)) {
+            return IS_ZH ? '请求太频繁（429），稍后再试' : 'Rate limited (429). Try again later.';
+        }
+        if (/连接失败|URLError|timed out|timeout/i.test(s)) {
+            return IS_ZH
+                ? '连不上该地址，请检查网络与 Embeddings 地址'
+                : 'Cannot reach the endpoint. Check the network and the embeddings base_url.';
+        }
+        return s.length > 220 ? s.slice(0, 220) + '…' : s;
+    }
+
+    /* 服务端只回传掩码（xxx***），不能当真实 Key 显示在输入框里 */
+    function isMask(v) {
+        return !v || /\*{2,}/.test(v);
+    }
+
     const RagPanel = {
         data() {
             return {
@@ -243,6 +292,9 @@
                 editing: null,
                 testBusy: false,
                 testRes: null,
+                editErr: '',            /* 弹窗内错误（保存失败时必须看得见） */
+                keyMask: '',          /* 服务端回传的密钥掩码，用于提示「已保存」 */
+                keyState: '',         /* 服务端给的密钥真实状态：ok / empty / masked / broken */
                 /* 知识库 */
                 kbSourceId: '',
                 docText: '',
@@ -300,7 +352,18 @@
             async api(url, opts) {
                 const r = await fetch(url, opts);
                 const data = await r.json().catch(() => ({}));
-                if (!r.ok) throw new Error(data.detail || data.error || ('HTTP ' + r.status));
+                if (!r.ok) {
+                    /* FastAPI 的 422 detail 是数组，直接 new Error(array) 会变成 "[object Object]"，
+                     * 用户什么都看不懂。这里把每个字段的报错拼成一行人话。 */
+                    let msg = data.detail || data.error || '';
+                    if (Array.isArray(msg)) {
+                        msg = msg.map(d => {
+                            const loc = Array.isArray(d.loc) ? d.loc.filter(x => x !== 'body').join('.') : '';
+                            return (loc ? loc + ': ' : '') + (d.msg || JSON.stringify(d));
+                        }).join('; ');
+                    }
+                    throw new Error(String(msg || ('HTTP ' + r.status)));
+                }
                 return data;
             },
             async load() {
@@ -336,8 +399,13 @@
 
             /* ---------------- 挂载源 ---------------- */
 
+            keySavedTip() {
+                return T.keySavedTip.replace('{mask}', this.keyMask || '');
+            },
             newSource() {
                 this.testRes = null;
+                this.keyMask = '';
+                this.keyState = 'empty';
                 this.editing = {
                     id: '', name: '', kind: 'local', store: 'sqlite_local',
                     enabled: true, collection: 'default', embedder: 'hash',
@@ -346,11 +414,27 @@
             },
             editSource(src) {
                 this.testRes = null;
+                this.editErr = '';
                 this.editing = JSON.parse(JSON.stringify(src));
                 this.editing.store_cfg = this.editing.store_cfg || {};
                 this.editing.embedder_cfg = this.editing.embedder_cfg || {};
+                this.keyState = src.key_state || 'empty';
+                /* 服务端只回传掩码（sk-xxx***），不能当成真实 Key 显示在输入框里。
+                 * 把它摘出来单独提示「已保存」，输入框留空表示沿用原 Key。 */
+                const k = this.editing.embedder_cfg.api_key || '';
+                if (isMask(k)) {
+                    this.keyMask = k;
+                    this.editing.embedder_cfg.api_key = '';
+                } else {
+                    this.keyMask = '';
+                }
             },
-            closeEditor() { this.testRes = null; this.editing = null; },
+            onKeyInput() {
+                this.testRes = null;
+                /* 用户一动手输入就认为 Key 状态未知（保存前不确定） */
+                this.keyState = 'typing';
+            },
+            closeEditor() { this.testRes = null; this.editing = null; this.keyMask = ''; this.keyState = ''; },
             storeChanged() {
                 if (!this.editing) return;
                 const a = this.curStore;
@@ -362,10 +446,11 @@
                 if (!this.editing) return;
                 this.testRes = null;
                 if (this.editing.embedder === 'openai') {
+                    const k = this.editing.embedder_cfg.api_key || '';
                     this.editing.embedder_cfg = {
                         base_url: this.editing.embedder_cfg.base_url || '',
                         model: this.editing.embedder_cfg.model || '',
-                        api_key: this.editing.embedder_cfg.api_key || '',
+                        api_key: isMask(k) ? '' : k,
                     };
                 } else {
                     this.editing.embedder_cfg = {};
@@ -376,13 +461,14 @@
                 if (!e) return;
                 this.testBusy = true;
                 this.testRes = null;
+                const cfg = e.embedder_cfg || {};
                 try {
                     const d = await this.api('/api/rag/test-embedding', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             source_id: e.id || '',
                             embedder: e.embedder,
-                            embedder_cfg: e.embedder_cfg || {},
+                            embedder_cfg: cfg,
                             store: e.store,
                             store_cfg: e.store_cfg || {},
                         }),
@@ -406,9 +492,11 @@
                     }
                     this.testRes = { ok: ok, msg: msg };
                 } catch (ex) {
+                    const raw = ex && ex.message ? ex.message : String(ex || '');
                     this.testRes = {
                         ok: false,
-                        msg: T.testFail + ': ' + String(ex && ex.message ? ex.message : ex),
+                        /* 一定要有文字，否则用户看到的是「点了按钮什么都没发生」 */
+                        msg: T.testFail + ': ' + (friendlyErr(raw) || ('HTTP ' + (ex && ex.status ? ex.status : '?'))),
                     };
                 }
                 this.testBusy = false;
@@ -416,7 +504,8 @@
             async saveSource() {
                 const e = this.editing;
                 if (!e) return;
-                if (!e.id.trim()) { this.err = T.id + ' ?'; return; }
+                this.editErr = '';
+                if (!e.id.trim()) { this.editErr = T.id + ' ?'; return; }
                 if (!e.name.trim()) e.name = e.id;
                 const body = {
                     id: e.id.trim(), name: e.name.trim(), kind: e.kind,
@@ -436,9 +525,12 @@
                     this.sources = d.sources || [];
                     this.editing = null;
                     this.err = '';
+                    this.editErr = '';
                     if (!this.kbSourceId && this.sources.length) this.kbSourceId = this.sources[0].id;
                 } catch (ex) {
-                    this.err = String(ex && ex.message ? ex.message : ex);
+                    const raw = ex && ex.message ? ex.message : String(ex || '');
+                    this.editErr = friendlyErr(raw) || raw;
+                    this.err = this.editErr;
                 }
             },
             async toggleSource(src) {
@@ -579,6 +671,13 @@
               {{ s.name || s.id }}
               <span class="tag mono">{{ s.id }}</span>
               <span class="tag" v-if="s.kind==='external'">{{ T.typeExternal }}</span>
+              <span class="tag tag-ok" v-if="s.embedder==='openai' && s.key_state==='ok'">
+                {{ T.keyConfigured }}
+              </span>
+              <span class="tag tag-bad" v-else-if="s.embedder==='openai' && (s.key_state==='broken' || s.key_state==='masked')">
+                {{ T.keyBroken }}
+              </span>
+              <span class="tag" v-else-if="s.embedder==='openai'">{{ T.keyMissing }}</span>
             </div>
             <div class="muted rag-src-meta">
               <template v-if="s.kind==='external'">{{ s.store_cfg.base_url || '' }}</template>
@@ -603,6 +702,7 @@
           <button class="icon-btn" @click="closeEditor()">×</button>
         </div>
         <div class="modal-body">
+          <div v-if="editErr" class="rag-err">{{ editErr }}</div>
           <label class="field">
             <span class="field-label">{{ T.id }}</span>
             <input class="input" v-model="editing.id" placeholder="my-kb">
@@ -669,7 +769,14 @@
             <label class="field">
               <span class="field-label">{{ T.apiKey }}</span>
               <input class="input" type="password" v-model="editing.embedder_cfg.api_key"
-                     @input="testRes=null">
+                     :placeholder="keyMask ? keySavedTip() : T.apiKeyPh"
+                     @input="onKeyInput()">
+              <span class="muted rag-key-tip" v-if="keyMask">
+                {{ T.keyConfigured }} — {{ keyMask }}
+              </span>
+              <span class="rag-warn" v-if="keyState==='broken'">
+                {{ T.keyBrokenTip }}
+              </span>
             </label>
             <div class="rag-test-row">
               <button class="copy-btn" type="button" :disabled="testBusy" @click="testEmbedding()">
@@ -678,6 +785,7 @@
               <span v-if="testRes" class="rag-test-msg" :class="testRes.ok ? 'ok' : 'err'">
                 {{ testRes.msg }}
               </span>
+              <span v-else class="rag-test-msg muted">{{ T.testIdle }}</span>
             </div>
           </template>
 

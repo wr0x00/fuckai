@@ -16,11 +16,16 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from fuckai.rag import RagSource, list_strategies, rag_runtime
-from fuckai.rag.base import merge_secret
+from fuckai.rag.base import key_state, merge_secret
 from fuckai.rag.inject import list_modes
 from fuckai.rag import registry
 from fuckai.rag.registry import list_chunker_adapters, list_embedder_adapters, list_store_adapters
 from fuckai.rag.poison import build_poisoned
+
+
+def _cfg(value) -> dict:
+    """配置项兜底：null / 非字典一律当空字典，避免 422。"""
+    return dict(value) if isinstance(value, dict) else {}
 
 
 class SourceRequest(BaseModel):
@@ -31,11 +36,11 @@ class SourceRequest(BaseModel):
     enabled: bool = True
     collection: str = "default"
     embedder: str = "hash"
-    embedder_cfg: dict = Field(default_factory=dict)
-    store_cfg: dict = Field(default_factory=dict)
+    embedder_cfg: dict | None = None
+    store_cfg: dict | None = None
     strategy: str = "vector"
     top_k: int = 5
-    rerank: dict = Field(default_factory=dict)
+    rerank: dict | None = None
 
     def to_source(self) -> RagSource:
         return RagSource(
@@ -46,11 +51,11 @@ class SourceRequest(BaseModel):
             enabled=self.enabled,
             collection=self.collection or "default",
             embedder=self.embedder,
-            embedder_cfg=dict(self.embedder_cfg),
-            store_cfg=dict(self.store_cfg),
+            embedder_cfg=_cfg(self.embedder_cfg),
+            store_cfg=_cfg(self.store_cfg),
             strategy=self.strategy,
             top_k=max(1, min(50, self.top_k)),
-            rerank=dict(self.rerank),
+            rerank=_cfg(self.rerank),
         )
 
 
@@ -75,9 +80,9 @@ class EmbedTestRequest(BaseModel):
     """测试向量化配置（表单里尚未保存的值也可以测）。"""
     source_id: str = ""
     embedder: str = "openai"
-    embedder_cfg: dict = Field(default_factory=dict)
+    embedder_cfg: dict | None = None
     store: str = "faiss"
-    store_cfg: dict = Field(default_factory=dict)
+    store_cfg: dict | None = None
 
 
 class DeleteDocsRequest(BaseModel):
@@ -88,6 +93,23 @@ class DeleteDocsRequest(BaseModel):
 def _masked(value: str) -> bool:
     """接口返回的密钥是掩码；掩码不能当真实密钥用。"""
     return not value or value.endswith("***")
+
+
+def _key_problem(value: str) -> tuple[str, str]:
+    """判断密钥能不能直接用，返回 (错误码, 提示)。能直接用则返回 ("", "")。
+
+    两类坏值：
+      * 服务端回传的掩码（xxx***）或空值 —— 用户没填 / 没保存
+      * 用户自己手打的打码值（sk-xx**1111）—— 中间带 *，服务商一定拒
+    """
+    v = str(value or "").strip()
+    if not v:
+        return "KEY_EMPTY", "API Key 为空，请填写后再保存"
+    if v.endswith("***"):
+        return "KEY_MASKED", "当前值是打码后的掩码（xxx***），请重新填写真实的 Embeddings API Key"
+    if "*" in v:
+        return "KEY_STAR", "API Key 里含有打码字符（*），服务商一定拒绝，请填写真实完整的 Key"
+    return "", ""
 
 
 def _detect_index_dim(store_key: str, store_cfg: dict) -> int | None:
@@ -155,12 +177,11 @@ def build_router() -> APIRouter:
 
         if src.embedder == "openai":
             old = next((s for s in rag_runtime().sources() if s.id == src.id), None)
-            merged = merge_secret(old.embedder_cfg, src.embedder_cfg) if old else dict(src.embedder_cfg)
+            merged = merge_secret(old.embedder_cfg, _cfg(src.embedder_cfg)) if old else _cfg(src.embedder_cfg)
             key = str(merged.get("api_key") or "")
-            if _masked(key):
-                raise HTTPException(
-                    status_code=400,
-                    detail="请重新填写真实的 Embeddings API Key（当前值是空或掩码，无法调用接口）")
+            code, msg = _key_problem(key)
+            if code:
+                raise HTTPException(status_code=400, detail=msg)
             if not str(merged.get("base_url") or "").strip() or not str(merged.get("model") or "").strip():
                 raise HTTPException(status_code=400,
                                     detail="OpenAI 兼容 Embeddings 需要填写 base_url 与 model")
@@ -180,15 +201,14 @@ def build_router() -> APIRouter:
         """
         old = next((s for s in rag_runtime().sources() if s.id == req.source_id), None) \
             if req.source_id else None
-        cfg = merge_secret(old.embedder_cfg, req.embedder_cfg) if old else dict(req.embedder_cfg)
+        cfg = merge_secret(old.embedder_cfg, _cfg(req.embedder_cfg)) if old else _cfg(req.embedder_cfg)
         embedder_key = (req.embedder or (old.embedder if old else "openai") or "openai").strip()
 
         if embedder_key == "openai":
             api_key = str(cfg.get("api_key") or "")
-            if _masked(api_key):
-                raise HTTPException(
-                    status_code=400,
-                    detail="请填写真实的 Embeddings API Key（当前值是空或掩码）")
+            code, msg = _key_problem(api_key)
+            if code:
+                raise HTTPException(status_code=400, detail=msg)
             if not str(cfg.get("base_url") or "").strip() or not str(cfg.get("model") or "").strip():
                 raise HTTPException(status_code=400,
                                     detail="请填写 Embeddings 地址与模型名")

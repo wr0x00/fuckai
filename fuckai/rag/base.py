@@ -91,6 +91,8 @@ class RagSource:
             "strategy": self.strategy,
             "top_k": self.top_k,
             "rerank": _redact(self.rerank),
+            # 密钥真实状态：ok / empty / masked / broken，前端据此提示「已保存」还是「Key 有问题」
+            "key_state": key_state(self.embedder_cfg),
         }
 
     def to_storage_dict(self) -> dict:
@@ -247,6 +249,21 @@ def _redact(cfg: dict) -> dict:
         else:
             out[k] = v
     return out
+
+
+def key_state(cfg: dict, key: str = "api_key") -> str:
+    """密钥健康状态：ok（可直接用）/ empty（没填）/ masked（服务端掩码）/ broken（用户手打带 * 的打码值）。
+
+    掩码后的值一律带 *，所以只能在打码前判断 —— 这里读的是落盘的原始值。
+    """
+    v = str((cfg or {}).get(key) or "").strip()
+    if not v:
+        return "empty"
+    if "*" in v:
+        # 服务端自己打的掩码是 xxx***，那是「已保存」的信号；
+        # 中间带 * 的（sk-xx**1111）是用户手打的打码值，调用必被拒。
+        return "masked" if v.endswith("***") else "broken"
+    return "ok"
 
 
 def merge_secret(dst: dict, src: dict) -> dict:
