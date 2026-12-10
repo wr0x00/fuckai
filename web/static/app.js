@@ -881,22 +881,22 @@ createApp({
         /* ---- 直连对话的 RAG 挂载 ---- */
 
         chatRagActive() {
-            if (this.chat.rag_source_ids === null) {
+            if (this.chat.rag_source_ids == null) {
                 return this.ragSources.some(s => s.enabled);
             }
-            return this.chat.rag_source_ids.length > 0;
+            return (this.chat.rag_source_ids || []).length > 0;
         },
 
         chatRagChecked(id) {
-            if (this.chat.rag_source_ids === null) {
+            if (this.chat.rag_source_ids == null) {
                 const s = this.ragSources.find(x => x.id === id);
                 return !!(s && s.enabled);
             }
-            return this.chat.rag_source_ids.includes(id);
+            return (this.chat.rag_source_ids || []).includes(id);
         },
 
         toggleChatRagSource(id) {
-            const cur = this.chat.rag_source_ids === null
+            const cur = this.chat.rag_source_ids == null
                 ? this.ragSources.filter(s => s.enabled).map(s => s.id)
                 : this.chat.rag_source_ids.slice();
             const i = cur.indexOf(id);
@@ -1196,6 +1196,10 @@ createApp({
                 attachments: [],
                 mcpEnabled: this.chat.mcpEnabled || false,
                 ctx: { enabled: true, rounds: 6, mode: 'compress', chars: 300 },
+                /* missing these makes rag_source_ids undefined; chatRagActive() then reads .length and throws, breaking the whole render (black screen) */
+                rag_source_ids: null,
+                rag_mode: 'user_prefix',
+                resend: null,
             };
             this.chatSessionsRefresh();
         },
